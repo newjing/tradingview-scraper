@@ -2,6 +2,18 @@
 
 本项目用 Python 从 TradingView 抓取 EUA 期货的日线、1 小时线和 5 分钟线，按 UTC 合并为 CSV。日线包含持仓量（OI），缺失时可从 Barchart 手工补齐。脚本从命令行按次运行，完成后退出。
 
+## 最终行情数据
+
+清洗并合并后的行情保存在 [data/clean_ohlcv/](data/clean_ohlcv/)。分析和回测可直接读取下列 CSV，时间戳均为 UTC。
+
+| 周期 | 文件 | 字段 |
+| --- | --- | --- |
+| 日线 | [1d_utc.csv](data/clean_ohlcv/1d_utc.csv) | 开高低收、成交量、持仓量（`oi`） |
+| 1 小时 | [1H_utc.csv](data/clean_ohlcv/1H_utc.csv) | 开高低收、成交量 |
+| 5 分钟 | [5m_utc.csv](data/clean_ohlcv/5m_utc.csv) | 开高低收、成交量 |
+
+2026-12-08 的归档更新于盘中，当天最后一根 5 分钟 K 线的起始时间为 09:10 UTC。后续更新的覆盖时间可查看各文件最后一行的 `datetime`。
+
 ## 首次安装与配置
 
 以下命令适用于 macOS / Linux，使用 Python 3.11。已有本地仓库时，直接从仓库根目录创建虚拟环境。
