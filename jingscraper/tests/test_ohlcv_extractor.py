@@ -5,6 +5,7 @@ Tests for the OHLCV Extractor module.
 import os
 import sys
 import unittest
+from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
 
@@ -53,6 +54,70 @@ class TestOHLCVExtractor(unittest.TestCase):
         extractor = OHLCVExtractor(debug_mode=False)
         self.assertIsInstance(extractor, OHLCVExtractor)
         self.assertIn("wss://data.tradingview.com", extractor.ws_url)
+
+    def test_cookie_auth_values_are_parsed_without_exposing_other_cookies(self):
+        raw = "analytics=ignored; sessionid=session-value; sessionid_sign=signed=value"
+        header = OHLCVExtractor._session_cookie_header(raw)
+
+        self.assertEqual(
+            header, "sessionid=session-value; sessionid_sign=signed=value"
+        )
+        self.assertNotIn("analytics", header)
+
+    def test_open_interest_is_merged_by_utc_date(self):
+        timestamp = int(datetime(2024, 1, 2, 7, tzinfo=timezone.utc).timestamp())
+        price_result = {
+            "data": [{"timestamp": timestamp, "close": 75.96}],
+            "metadata": {},
+        }
+        oi_result = {
+            "success": True,
+            "symbol": "ICEENDEX:ECFZ2024_OI",
+            "bars_received": 1,
+            "data": [{"timestamp": timestamp, "close": 246427}],
+            "metadata": {"error": None},
+        }
+
+        OHLCVExtractor._merge_open_interest_result(price_result, oi_result)
+
+        self.assertEqual(price_result["data"][0]["oi"], 246427)
+        self.assertEqual(
+            price_result["metadata"]["open_interest"]["bars_matched"], 1
+        )
+
+    def test_open_interest_failure_keeps_price_bars(self):
+        price_result = {"data": [{"timestamp": 1, "close": 75.96}], "metadata": {}}
+        oi_result = {
+            "success": False,
+            "symbol": "ICEENDEX:ECFZ2024_OI",
+            "bars_received": 0,
+            "data": [],
+            "metadata": {"error": "unavailable"},
+        }
+
+        OHLCVExtractor._merge_open_interest_result(price_result, oi_result)
+
+        self.assertIsNone(price_result["data"][0]["oi"])
+        self.assertEqual(
+            price_result["metadata"]["open_interest"]["error"], "unavailable"
+        )
+
+    def test_zero_open_interest_is_treated_as_missing(self):
+        price_result = {"data": [{"timestamp": 1, "close": 75.96}], "metadata": {}}
+        oi_result = {
+            "success": True,
+            "symbol": "ICEENDEX:ECFZ2024_OI",
+            "bars_received": 1,
+            "data": [{"timestamp": 1, "close": 0.0}],
+            "metadata": {"error": None},
+        }
+
+        OHLCVExtractor._merge_open_interest_result(price_result, oi_result)
+
+        self.assertIsNone(price_result["data"][0]["oi"])
+        self.assertEqual(
+            price_result["metadata"]["open_interest"]["bars_matched"], 0
+        )
 
 
 if __name__ == "__main__":

@@ -159,7 +159,11 @@ class RealTimeData:
             args (list): The arguments for the function.
         """
         message = self.create_message(func, args)
-        logging.debug("Sending message: %s", message)
+        if func == "set_auth_token":
+            safe_message = self.create_message(func, ["<redacted>"])
+            logging.debug("Sending message: %s", safe_message)
+        else:
+            logging.debug("Sending message: %s", message)
 
         try:
             self.ws.send(message)

@@ -49,7 +49,7 @@ ROLL_ADJUSTMENTS: List[RollAdjustment] = [
 ]
 
 OUTPUT_FIELDS = {
-    "1D": ["datetime", "date", "open", "high", "low", "close", "volume"],
+    "1D": ["datetime", "date", "open", "high", "low", "close", "volume", "oi"],
     "1h": ["datetime", "date", "time", "open", "high", "low", "close", "volume"],
     "5m": ["datetime", "date", "time", "open", "high", "low", "close", "volume"],
 }

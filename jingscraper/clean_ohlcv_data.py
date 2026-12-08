@@ -6,7 +6,7 @@ Clean OHLCV JSON data and output CSV with selected fields.
 import argparse
 import csv
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Iterable, Dict, Any, List, Optional
 
@@ -55,7 +55,7 @@ def _normalize_row(
     if not time_value:
         time_value = "00:00:00"
 
-    return {
+    row = {
         "datetime": f"{date_value} {time_value}",
         "date": date_value,
         "time": time_value,
@@ -65,6 +65,9 @@ def _normalize_row(
         "close": bar.get("close"),
         "volume": bar.get("volume"),
     }
+    if "oi" in bar:
+        row["oi"] = bar.get("oi")
+    return row
 
 
 def _filter_bars(
@@ -100,11 +103,13 @@ def _build_open_time_map(bars: Iterable[Dict[str, Any]]) -> Dict[str, str]:
 
 
 def _write_csv(path: Path, rows: Iterable[Dict[str, Any]]) -> None:
+    materialized_rows = list(rows)
+    fields = FIELDS + (["oi"] if any("oi" in row for row in materialized_rows) else [])
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=FIELDS)
+        writer = csv.DictWriter(handle, fieldnames=fields)
         writer.writeheader()
-        for row in rows:
+        for row in materialized_rows:
             writer.writerow(row)
 
 
@@ -140,7 +145,11 @@ def main() -> int:
     args = parser.parse_args()
 
     start_dt = _parse_date(args.start_date)
-    end_dt = _parse_date(args.end_date) if args.end_date else datetime.now(timezone.utc)
+    end_dt = (
+        _parse_date(args.end_date) + timedelta(days=1) - timedelta(microseconds=1)
+        if args.end_date
+        else datetime.now(timezone.utc)
+    )
 
     input_dir = Path(args.input_dir)
     output_dir = Path(args.output_dir)

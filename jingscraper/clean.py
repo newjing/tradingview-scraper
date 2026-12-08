@@ -6,7 +6,7 @@ Single entry point to clean OHLCV JSON data for a given timeframe.
 import argparse
 import os
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
@@ -56,7 +56,11 @@ def main() -> int:
     args = parser.parse_args()
 
     start_dt = _parse_date(args.start_date)
-    end_dt = _parse_date(args.end_date) if args.end_date else datetime.now(timezone.utc)
+    end_dt = (
+        _parse_date(args.end_date) + timedelta(days=1) - timedelta(microseconds=1)
+        if args.end_date
+        else datetime.now(timezone.utc)
+    )
 
     symbol_slug = args.symbol.replace(":", "_")
     json_path = Path(args.input_dir) / f"{symbol_slug}_{args.timeframe}.json"

@@ -5,8 +5,11 @@ import time
 import logging
 import re
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Dict, List, Optional, Any
 
+import requests
+from dotenv import dotenv_values
 from websocket import create_connection, WebSocketTimeoutException, WebSocketConnectionClosedException
 
 from .price import RealTimeData
@@ -16,6 +19,9 @@ logger = logging.getLogger(__name__)
 
 class OHLCVExtractor(RealTimeData):
     """Custom OHLCV data extractor with reusable functions."""
+
+    _auth_checked = False
+    _cached_auth_token: Optional[str] = None
 
     def __init__(self, debug_mode: bool = False):
         # Avoid opening a WebSocket in the base initializer.
@@ -49,6 +55,69 @@ class OHLCVExtractor(RealTimeData):
             logging.getLogger("websocket").setLevel(logging.WARNING)
             logger.setLevel(logging.WARNING)
 
+    @classmethod
+    def _get_auth_token(cls) -> str:
+        """Exchange configured TradingView session cookies for a WebSocket token."""
+        if cls._auth_checked:
+            return cls._cached_auth_token or "unauthorized_user_token"
+
+        cls._auth_checked = True
+        env_path = Path(__file__).resolve().parents[1] / ".env"
+        raw_cookie = (dotenv_values(env_path).get("TRADINGVIEW_COOKIE") or "").strip()
+        cookie_header = cls._session_cookie_header(raw_cookie)
+        if not cookie_header:
+            return "unauthorized_user_token"
+
+        try:
+            response = requests.get(
+                "https://www.tradingview.com/",
+                headers={
+                    "Cookie": cookie_header,
+                    "User-Agent": cls._user_agent(),
+                },
+                timeout=10,
+            )
+            response.raise_for_status()
+            match = re.search(r'"auth_token":"([^"]+)"', response.text)
+            if match:
+                cls._cached_auth_token = match.group(1)
+        except requests.RequestException as exc:
+            logger.warning("Unable to authenticate TradingView session: %s", exc)
+
+        return cls._cached_auth_token or "unauthorized_user_token"
+
+    @staticmethod
+    def _session_cookie_header(raw_cookie: str) -> str:
+        """Keep only the two cookies required to obtain a chart auth token."""
+        cookie_parts: Dict[str, str] = {}
+        for part in raw_cookie.split(";"):
+            key, separator, value = part.strip().partition("=")
+            if separator and key in {"sessionid", "sessionid_sign"}:
+                cookie_parts[key] = value
+        if "sessionid" not in cookie_parts:
+            return ""
+        return "; ".join(
+            f"{key}={cookie_parts[key]}"
+            for key in ("sessionid", "sessionid_sign")
+            if key in cookie_parts
+        )
+
+    @staticmethod
+    def _user_agent() -> str:
+        return (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        )
+
+    def _initialize_sessions(self, quote_session: str, chart_session: str):
+        """Initialize TradingView sessions with configured login when available."""
+        self.send_message("set_auth_token", [self._get_auth_token()])
+        self.send_message("set_locale", ["en", "US"])
+        self.send_message("chart_create_session", [chart_session, ""])
+        self.send_message("quote_create_session", [quote_session])
+        self.send_message("quote_set_fields", [quote_session, *self._get_quote_fields()])
+        self.send_message("quote_hibernate_all", [quote_session])
+
     def _open_websocket(self) -> Optional[str]:
         last_error: Optional[Exception] = None
         for attempt in range(1, self.connect_retries + 1):
@@ -76,6 +145,7 @@ class OHLCVExtractor(RealTimeData):
         timeframe: str = "1D",
         bars_count: int = 10,
         timeout: int = 30,
+        include_open_interest: bool = True,
     ) -> Dict[str, Any]:
         """
         Retrieves OHLCV data for a specific symbol.
@@ -85,6 +155,8 @@ class OHLCVExtractor(RealTimeData):
             timeframe: Desired timeframe ('1m', '5m', '15m', '30m', '1h', '1D', '1W', '1M')
             bars_count: Number of historical bars to retrieve
             timeout: Maximum wait time in seconds
+            include_open_interest: Fetch and merge the daily TradingView OI service
+                symbol. This only applies to the 1D timeframe.
         """
         start_time = time.time()
         result = {
@@ -152,6 +224,25 @@ class OHLCVExtractor(RealTimeData):
                 except Exception:
                     pass
 
+        if (
+            include_open_interest
+            and timeframe == "1D"
+            and not symbol.endswith("_OI")
+            and result["success"]
+        ):
+            oi_extractor = OHLCVExtractor(debug_mode=self.debug_mode)
+            oi_result = oi_extractor.get_ohlcv_data(
+                self._open_interest_symbol(symbol),
+                timeframe="1D",
+                bars_count=bars_count,
+                timeout=timeout,
+                include_open_interest=False,
+            )
+            self._merge_open_interest_result(result, oi_result)
+            result["metadata"]["processing_time_seconds"] = round(
+                time.time() - start_time, 2
+            )
+
         return result
 
     def get_ohlcv_history(
@@ -164,6 +255,7 @@ class OHLCVExtractor(RealTimeData):
         timeout: int = 60,
         max_packets: int = 500,
         idle_timeout: int = 30,
+        include_open_interest: bool = True,
     ) -> Dict[str, Any]:
         """
         Retrieves OHLCV history between start_ts and end_ts using pagination.
@@ -177,6 +269,8 @@ class OHLCVExtractor(RealTimeData):
             timeout: Maximum total wait time in seconds.
             max_packets: Safety cap to avoid infinite loops.
             idle_timeout: Max seconds to wait without new data after a request.
+            include_open_interest: Fetch and merge the daily TradingView OI service
+                symbol. This only applies to the 1D timeframe.
         """
         start_time = time.time()
         end_ts = end_ts or int(time.time())
@@ -312,6 +406,49 @@ class OHLCVExtractor(RealTimeData):
                 except Exception:
                     pass
 
+        replay_windows = 0
+        if (
+            collected
+            and min(collected) > start_ts
+            and timeframe not in {"1D", "1W", "1M"}
+            and self._get_auth_token() != "unauthorized_user_token"
+        ):
+            reference_ts = min(collected) - 1
+            replay_chunk_size = min(max(1, int(chunk_size)), 5000)
+            while min(collected) > start_ts:
+                replay_result = self.get_ohlcv_replay_window(
+                    symbol=symbol,
+                    timeframe=timeframe,
+                    reference_ts=reference_ts,
+                    bars_count=replay_chunk_size,
+                    timeout=min(timeout, 60),
+                )
+                if not replay_result.get("success"):
+                    replay_error = (replay_result.get("metadata") or {}).get("error")
+                    result["metadata"]["error"] = (
+                        f"Replay backfill failed: {replay_error or 'No data returned'}"
+                    )
+                    break
+
+                previous_earliest = min(collected)
+                for bar in replay_result.get("data") or []:
+                    timestamp = bar.get("timestamp")
+                    if timestamp is not None:
+                        collected[int(timestamp)] = bar
+                current_earliest = min(collected)
+                if current_earliest >= previous_earliest:
+                    result["metadata"]["error"] = "Replay backfill made no progress"
+                    break
+
+                replay_windows += 1
+                reference_ts = current_earliest - 1
+
+            if min(collected) <= start_ts:
+                result["success"] = True
+                result["metadata"]["error"] = None
+
+        result["metadata"]["replay_windows"] = replay_windows
+
         if collected:
             filtered = [
                 bar
@@ -324,7 +461,214 @@ class OHLCVExtractor(RealTimeData):
         if not result["success"] and result["metadata"]["error"] is None:
             result["metadata"]["error"] = "No data returned"
 
+        if (
+            include_open_interest
+            and timeframe == "1D"
+            and not symbol.endswith("_OI")
+            and result["success"]
+        ):
+            oi_extractor = OHLCVExtractor(debug_mode=self.debug_mode)
+            oi_result = oi_extractor.get_ohlcv_history(
+                symbol=self._open_interest_symbol(symbol),
+                timeframe="1D",
+                start_ts=start_ts,
+                end_ts=end_ts,
+                chunk_size=chunk_size,
+                timeout=timeout,
+                max_packets=max_packets,
+                idle_timeout=idle_timeout,
+                include_open_interest=False,
+            )
+            self._merge_open_interest_result(result, oi_result)
+            result["metadata"]["processing_time_seconds"] = round(
+                time.time() - start_time, 2
+            )
+
         return result
+
+    def get_ohlcv_replay_window(
+        self,
+        symbol: str,
+        timeframe: str,
+        reference_ts: int,
+        bars_count: int = 5000,
+        timeout: int = 60,
+    ) -> Dict[str, Any]:
+        """Fetch bars ending at a historical replay point using an authenticated session."""
+        started_at = time.time()
+        result: Dict[str, Any] = {
+            "success": False,
+            "symbol": symbol,
+            "timeframe": timeframe,
+            "bars_requested": bars_count,
+            "bars_received": 0,
+            "data": [],
+            "metadata": {
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "processing_time_seconds": 0,
+                "error": None,
+            },
+        }
+        if self._get_auth_token() == "unauthorized_user_token":
+            result["metadata"]["error"] = "Authenticated TradingView session required"
+            return result
+
+        collected: Dict[int, Dict[str, Any]] = {}
+        try:
+            conn_error = self._open_websocket()
+            if conn_error:
+                result["metadata"]["error"] = conn_error
+                return result
+            try:
+                self.ws.settimeout(5)
+            except Exception:
+                pass
+
+            quote_session = self.generate_session(prefix="qs_")
+            chart_session = self.generate_session(prefix="cs_")
+            replay_session = self.generate_session(prefix="rs_")
+            self._initialize_sessions(quote_session, chart_session)
+
+            adjustment = "none" if symbol.endswith("_OI") else "splits"
+            symbol_init = {"symbol": symbol, "adjustment": adjustment}
+            self.send_message("replay_create_session", [replay_session])
+            self.send_message(
+                "replay_add_series",
+                [
+                    replay_session,
+                    "req_replay_addseries",
+                    f"={json.dumps(symbol_init)}",
+                    self._convert_timeframe(timeframe),
+                ],
+            )
+            self.send_message(
+                "replay_reset",
+                [replay_session, "req_replay_reset", int(reference_ts)],
+            )
+            chart_init = {"replay": replay_session, "symbol": symbol_init}
+            self.send_message(
+                "resolve_symbol",
+                [chart_session, "sds_sym_1", f"={json.dumps(chart_init)}"],
+            )
+            self.send_message(
+                "create_series",
+                [
+                    chart_session,
+                    "sds_1",
+                    "s1",
+                    "sds_sym_1",
+                    self._convert_timeframe(timeframe),
+                    min(max(1, int(bars_count)), 5000),
+                    "",
+                ],
+            )
+
+            while time.time() - started_at <= timeout:
+                try:
+                    raw = self.ws.recv()
+                except WebSocketTimeoutException:
+                    continue
+                except WebSocketConnectionClosedException:
+                    result["metadata"]["error"] = "WebSocket connection closed"
+                    break
+
+                if re.match(r"~m~\d+~m~~h~\d+$", raw):
+                    try:
+                        self.ws.send(raw)
+                    except Exception:
+                        pass
+                    continue
+
+                for item in [x for x in re.split(r"~m~\d+~m~", raw) if x]:
+                    try:
+                        packet = json.loads(item)
+                    except Exception:
+                        continue
+                    if packet.get("m") == "timescale_update":
+                        for bar in self._extract_ohlc_from_packet(packet):
+                            timestamp = bar.get("timestamp")
+                            if timestamp is not None:
+                                collected[int(timestamp)] = bar
+                        if collected:
+                            result["success"] = True
+                            raise StopIteration
+                    if packet.get("m") in {
+                        "series_error",
+                        "symbol_error",
+                        "protocol_error",
+                        "critical_error",
+                    }:
+                        result["metadata"]["error"] = str(packet.get("p"))
+                        raise StopIteration
+
+        except StopIteration:
+            pass
+        except Exception as error:
+            result["metadata"]["error"] = str(error)
+        finally:
+            result["metadata"]["processing_time_seconds"] = round(
+                time.time() - started_at, 2
+            )
+            if self.ws is not None:
+                try:
+                    self.ws.close()
+                except Exception:
+                    pass
+
+        if collected:
+            result["data"] = [bar for _, bar in sorted(collected.items())]
+            result["bars_received"] = len(result["data"])
+        if not result["success"] and result["metadata"]["error"] is None:
+            result["metadata"]["error"] = f"Timeout after {timeout} seconds"
+        return result
+
+    @staticmethod
+    def _open_interest_symbol(symbol: str) -> str:
+        """Return TradingView's daily open-interest service symbol."""
+        if symbol.endswith("_OI"):
+            return symbol
+        return f"{symbol}_OI"
+
+    @staticmethod
+    def _merge_open_interest_result(
+        price_result: Dict[str, Any], oi_result: Dict[str, Any]
+    ) -> None:
+        """Merge OI close values into price bars by UTC calendar date."""
+        oi_by_date: Dict[str, Any] = {}
+        if oi_result.get("success"):
+            for oi_bar in oi_result.get("data") or []:
+                timestamp = oi_bar.get("timestamp")
+                if timestamp is None:
+                    continue
+                date_value = datetime.fromtimestamp(
+                    timestamp, tz=timezone.utc
+                ).strftime("%Y-%m-%d")
+                oi_value = oi_bar.get("close")
+                # TradingView can emit 0 as an unavailable value on a contract's
+                # final trading day. Do not overwrite a previously valid OI with it.
+                if oi_value in (None, 0, 0.0, "0", "0.0"):
+                    continue
+                oi_by_date[date_value] = oi_value
+
+        matched = 0
+        for price_bar in price_result.get("data") or []:
+            timestamp = price_bar.get("timestamp")
+            if timestamp is None:
+                price_bar["oi"] = None
+                continue
+            date_value = datetime.fromtimestamp(
+                timestamp, tz=timezone.utc
+            ).strftime("%Y-%m-%d")
+            price_bar["oi"] = oi_by_date.get(date_value)
+            if price_bar["oi"] is not None:
+                matched += 1
+
+        price_result["metadata"]["open_interest"] = {
+            "symbol": oi_result.get("symbol"),
+            "bars_received": oi_result.get("bars_received", 0),
+            "bars_matched": matched,
+            "error": (oi_result.get("metadata") or {}).get("error"),
+        }
 
     def _convert_timeframe(self, timeframe: str) -> str:
         """
@@ -355,7 +699,10 @@ class OHLCVExtractor(RealTimeData):
         """
         Adds the symbol to sessions with custom timeframe and bar count.
         """
-        resolve_symbol = json.dumps({"adjustment": "splits", "symbol": exchange_symbol})
+        adjustment = "none" if exchange_symbol.endswith("_OI") else "splits"
+        resolve_symbol = json.dumps(
+            {"adjustment": adjustment, "symbol": exchange_symbol}
+        )
         ws_timeframe = self._convert_timeframe(timeframe)
 
         self.send_message("quote_add_symbols", [quote_session, f"={resolve_symbol}"])

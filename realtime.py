@@ -352,6 +352,7 @@ def _fetch_bars(
     timeframe: str,
     start_dt: datetime,
     end_dt: datetime,
+    five_min_chunk_size: int = 5000,
 ) -> Dict[str, Any]:
     if timeframe in ("1D", "1h"):
         bars_count = bars_needed(start_dt, end_dt, timeframe)
@@ -368,10 +369,10 @@ def _fetch_bars(
         timeframe="5m",
         start_ts=int(start_dt.timestamp()),
         end_ts=int(end_dt.timestamp()),
-        chunk_size=1000,
+        chunk_size=five_min_chunk_size,
         timeout=300,
         max_packets=2000,
-        idle_timeout=60,
+        idle_timeout=15,
     )
 
 
@@ -414,6 +415,12 @@ def main() -> int:
         default="data/clean_ohlcv",
         help="Directory to merge results into.",
     )
+    parser.add_argument(
+        "--five-min-chunk-size",
+        type=int,
+        default=5000,
+        help="Bars requested per 5m pagination request.",
+    )
     args = parser.parse_args()
 
     if args.trading_days and args.trading_days > 0:
@@ -428,14 +435,22 @@ def main() -> int:
     timeframes = ["1h", "1D", "5m"]
     open_time_map = None
     merged_payloads: Dict[str, Dict[str, object]] = {}
+    fetch_failures: Dict[str, str] = {}
     valid_1h_dates: Set[str] = set()
     for timeframe in timeframes:
         target_csv = _resolve_target_path(target_dir, timeframe, symbol_slug)
         existing = _read_csv(target_csv)
-        result = _fetch_bars(args.symbol, timeframe, start_dt, end_dt)
+        result = _fetch_bars(
+            args.symbol,
+            timeframe,
+            start_dt,
+            end_dt,
+            five_min_chunk_size=args.five_min_chunk_size,
+        )
         new_rows: List[Dict[str, str]] = []
         if not result.get("success"):
             error = (result.get("metadata") or {}).get("error")
+            fetch_failures[timeframe] = str(error or "Unknown error")
             print(f"[{timeframe}] fetch failed: {error}")
         else:
             bars = result.get("data") or []
@@ -507,6 +522,13 @@ def main() -> int:
             f"[{timeframe}] merged {len(new_rows)} rows into {target_csv} "
             f"(replace_days={len(dates_to_replace)})"
         )
+
+    if fetch_failures:
+        failed = ", ".join(
+            f"{timeframe}: {error}" for timeframe, error in fetch_failures.items()
+        )
+        print(f"[abort] no files written because fetching failed ({failed})")
+        return 1
 
     if {"1D", "1h", "5m"}.issubset(set(merged_payloads)):
         clean_1d, clean_1h, clean_5m, invalid_closed_dates = _enforce_daily_integrity(
